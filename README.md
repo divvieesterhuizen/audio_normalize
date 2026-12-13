@@ -22,14 +22,33 @@ delete the folder.
 
 ## Run it
 
+### Shortcut (recommended)
+
+Double-click the **Create Shortcut** file for your system once. It adds an
+**Audio Normalize** shortcut that opens the window directly, with no terminal or console:
+
+| System | Double-click once | What you get |
+|---|---|---|
+| macOS | `Create Shortcut (Mac).command` | `Audio Normalize.app` in your Applications folder (`~/Applications`) and on the Desktop. Drag it to the Dock if you like. |
+| Windows | `Create Shortcut (Windows).bat` | A shortcut on the Desktop and in the Start menu. Right-click → **Pin to taskbar** if you like. |
+| Linux | `Create Shortcut (Linux).sh` (choose **Run**, or right-click → **Run as a Program**) | An app-menu entry and a Desktop icon. On GNOME, you may need to right-click the icon → **Allow Launching**. |
+
+The shortcut points at this folder. If you move the folder, double-click the Create
+Shortcut file again. When there's no terminal, errors are written to `normalize.log` in
+this folder. (From a terminal, `normalize.sh --create-shortcut` or
+`normalize.bat --create-shortcut` does the same thing.)
+
+### Without a shortcut
+
 | System | Window (pick a file or folder) | Terminal |
 |---|---|---|
 | macOS | Double-click `normalize.command` | `./normalize.sh "Movie.mkv"` |
 | Linux | Run `./normalize.sh` | `./normalize.sh "Movie.mkv"` |
 | Windows | Double-click `normalize.bat` | `normalize.bat "Movie.mkv"` |
 
-The window has two buttons, **Choose file…** and **Choose folder…**. Choosing a
-folder also processes its sub-folders.
+The window has a **Strength** dropdown (Light, Medium or Strong) and two buttons,
+**Choose file…** and **Choose folder…**. Pick the strength first, then choose what to
+process. Choosing a folder also processes its sub-folders.
 
 > macOS may block `normalize.command` the first time because it was downloaded.
 > If it does, right-click → **Open** → **Open**.

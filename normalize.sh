@@ -8,12 +8,27 @@
 set -e
 
 DIR=$(cd "$(dirname "$0")" && pwd)
+
+# Started from a shortcut there is no terminal, so use desktop notifications.
+notify() {
+    [ -t 1 ] && return 0
+    if [ "$(uname -s)" = "Darwin" ]; then
+        osascript -e "display notification \"$1\" with title \"Audio Normalize\"" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send "Audio Normalize" "$1" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+# Without a terminal, keep a log; if we fail before starting Python, say so.
+if [ ! -t 1 ] && [ $# -eq 0 ]; then exec >>"$DIR/normalize.log" 2>&1; fi
+trap 'rc=$?; [ $rc -ne 0 ] && notify "Could not start. Details are in normalize.log."' EXIT
 PY_VERSION=3.13.18
 PY_BUILD=20261110
 LOCAL_PY="$DIR/runtime/python/bin/python3"
 
-# The window needs tkinter; command-line mode doesn't.
-if [ $# -eq 0 ]; then
+# The window (and the shortcut that opens it) needs tkinter; command-line
+# mode doesn't.
+if [ $# -eq 0 ] || [ "$1" = "--create-shortcut" ]; then
     CHECK='import sys, tkinter; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
 else
     CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
@@ -56,6 +71,7 @@ download_python() {
     ARCHIVE="$DIR/runtime/$FILE"
 
     echo "Python 3.8+ not found - downloading a private copy (one time only)..."
+    notify "First run: downloading Python (about 30 MB). The window opens when it's done."
     mkdir -p "$DIR/runtime"
     if command -v curl >/dev/null 2>&1; then
         curl -fL --retry 3 --progress-bar -o "$ARCHIVE" "$URL"

@@ -1,7 +1,8 @@
 @echo off
 rem Launcher for Windows.
-rem   Double-click normalize.bat        -> opens the window
-rem   normalize.bat movie.mkv ...       -> command-line mode (same options as normalize.py)
+rem   Double-click normalize.bat           -> opens the window (console closes)
+rem   normalize.bat movie.mkv ...          -> command-line mode (same options as normalize.py)
+rem   normalize.bat --create-shortcut      -> Desktop + Start-menu shortcut, no console at all
 rem
 rem Uses Python 3.8+ if the computer has it. Otherwise downloads a private,
 rem portable Python into .\runtime\ (nothing is installed system-wide).
@@ -10,26 +11,36 @@ set "DIR=%~dp0"
 set "PY_VERSION=3.13.18"
 set "PY_BUILD=20261110"
 set "LOCALPY=%DIR%runtime\python\python.exe"
+set "LOCALPYW=%DIR%runtime\python\pythonw.exe"
+set "PYW="
 
-rem The window needs tkinter; command-line mode doesn't.
-if "%~1"=="" (
+rem The window (and the shortcut that opens it) needs tkinter; command-line
+rem mode doesn't.
+set "NEEDTK="
+if "%~1"=="" set "NEEDTK=1"
+if /i "%~1"=="--create-shortcut" set "NEEDTK=1"
+if defined NEEDTK (
     set "CHECK=import sys, tkinter; sys.exit(0 if sys.version_info >= (3, 8) else 1)"
 ) else (
     set "CHECK=import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)"
 )
 
+rem PY runs command-line mode; PYW (no console window) runs the window.
 if exist "%LOCALPY%" (
     set "PY="%LOCALPY%""
+    set "PYW="%LOCALPYW%""
     goto run
 )
 py -3 -c "%CHECK%" >nul 2>&1
 if not errorlevel 1 (
     set "PY=py -3"
+    set "PYW=pyw -3"
     goto run
 )
 python -c "%CHECK%" >nul 2>&1
 if not errorlevel 1 (
     set "PY=python"
+    where pythonw >nul 2>&1 && set "PYW=pythonw"
     goto run
 )
 
@@ -73,8 +84,14 @@ if errorlevel 1 (
 del "%ARCHIVE%"
 echo Python installed into %DIR%runtime\python
 set "PY="%LOCALPY%""
+set "PYW="%LOCALPYW%""
 
 :run
+rem Window mode: hand over to pythonw and let this console close.
+if "%~1"=="" if defined PYW (
+    start "" %PYW% "%DIR%normalize.py"
+    exit /b 0
+)
 %PY% "%DIR%normalize.py" %*
 set "RC=%errorlevel%"
 if not "%RC%"=="0" if "%~1"=="" pause

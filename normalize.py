@@ -553,15 +553,42 @@ def run_gui(opts):
     root.title("Audio Normalize")
     root.geometry("640x420")
     root.minsize(420, 260)
+    # When started from a shortcut the window can open behind others.
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(300, lambda: root.attributes("-topmost", False))
+    root.focus_force()
 
     bar = tk.Frame(root, padx=8, pady=8)
     bar.pack(fill="x")
-    tk.Label(bar, text="Even out loud/quiet audio. Originals are replaced."
-             ).pack(side="left")
+
+    # Strength dropdown: label shown -> preset key and a one-line explanation.
+    strengths = {
+        "Light": ("light", "Gentle: only evens out differences between scenes."),
+        "Medium": ("medium", "Evens out loud and quiet parts within scenes."),
+        "Strong (night mode)": ("strong", "Very even: whispers and explosions "
+                                          "end up close in volume."),
+    }
+    by_key = {key: label for label, (key, _) in strengths.items()}
+    strength_var = tk.StringVar(value=by_key[opts.strength])
+    tk.Label(bar, text="Strength:").pack(side="left")
+    strength_menu = tk.OptionMenu(bar, strength_var, *strengths)
+    strength_menu.pack(side="left", padx=(4, 0))
+
     btn_folder = tk.Button(bar, text="Choose folder...")
     btn_folder.pack(side="right")
     btn_file = tk.Button(bar, text="Choose file...")
     btn_file.pack(side="right", padx=(0, 6))
+
+    hint = tk.Label(root, anchor="w", padx=8, justify="left")
+    hint.pack(fill="x", pady=(0, 6))
+
+    def show_hint(*_):
+        hint.configure(text=strengths[strength_var.get()][1]
+                       + "  Originals are replaced.")
+
+    strength_var.trace_add("write", show_hint)
+    show_hint()
 
     text = scrolledtext.ScrolledText(root, height=15, state="disabled",
                                      font="TkFixedFont")
@@ -591,8 +618,8 @@ def run_gui(opts):
                 state["temp"] = temp
             elif kind == "finished":
                 state["busy"] = False
-                btn_file.configure(state="normal")
-                btn_folder.configure(state="normal")
+                for w in (btn_file, btn_folder, strength_menu):
+                    w.configure(state="normal")
                 if rest[0]:
                     messagebox.showerror("Audio Normalize", rest[0])
         root.after(100, pump)
@@ -601,8 +628,9 @@ def run_gui(opts):
         if not target or state["busy"]:
             return
         state["busy"] = True
-        btn_file.configure(state="disabled")
-        btn_folder.configure(state="disabled")
+        opts.strength = strengths[strength_var.get()][0]
+        for w in (btn_file, btn_folder, strength_menu):
+            w.configure(state="disabled")
 
         def work():
             err = None
@@ -644,7 +672,202 @@ def run_gui(opts):
 # Command line
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Shortcuts: a native, double-clickable launcher that opens the window
+# without a terminal (Mac .app, Windows .lnk, Linux .desktop)
+# --------------------------------------------------------------------------
+
+APP_NAME = "Audio Normalize"
+APP_ID = "local.audio-normalize"
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "normalize.py"
+LOG_FILE = HERE / "normalize.log"
+
+
+def popup(msg, error=True):
+    """Show a message box, for when there may be no terminal to print to."""
+    import platform
+    system = platform.system()
+    try:
+        if system == "Windows":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, APP_NAME,
+                                             0x10 if error else 0x40)
+        elif system == "Darwin":
+            subprocess.run(["osascript", "-e",
+                            f"display alert {json.dumps(APP_NAME)} message "
+                            f"{json.dumps(msg)}"
+                            + (" as critical" if error else "")])
+        elif shutil.which("zenity"):
+            subprocess.run(["zenity", "--error" if error else "--info",
+                            "--title", APP_NAME, "--text", msg])
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", APP_NAME, msg])
+    except Exception:
+        pass
+
+
+def popup_error(msg):
+    popup(msg, error=True)
+    print(f"error: {msg}", file=sys.stderr)
+
+
+def _shortcut_windows():
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if pythonw.exists():
+        # pythonw runs Python without a console window.
+        target, args = str(pythonw), f'"{SCRIPT}"'
+    else:
+        target, args = str(HERE / "normalize.bat"), ""
+    icon = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                        "System32", "SndVol.exe") + ",0"
+    # Values are passed through environment variables so paths with spaces,
+    # quotes or apostrophes need no escaping inside the PowerShell code.
+    ps = r"""
+$sh = New-Object -ComObject WScript.Shell
+foreach ($dir in @([Environment]::GetFolderPath('Desktop'),
+                   [Environment]::GetFolderPath('Programs'))) {
+    $p = Join-Path $dir ($env:AN_NAME + '.lnk')
+    $s = $sh.CreateShortcut($p)
+    $s.TargetPath = $env:AN_TARGET
+    $s.Arguments = $env:AN_ARGS
+    $s.WorkingDirectory = $env:AN_DIR
+    $s.Description = 'Even out loud and quiet audio in videos'
+    $s.IconLocation = $env:AN_ICON
+    $s.Save()
+    Write-Output $p
+}
+"""
+    env = dict(os.environ, AN_NAME=APP_NAME, AN_TARGET=target, AN_ARGS=args,
+               AN_DIR=str(HERE), AN_ICON=icon)
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-Command", ps],
+        env=env, capture_output=True, text=True, **_no_console())
+    if out.returncode != 0:
+        raise Fatal(f"could not create shortcut: {out.stderr.strip()}")
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
+def _shortcut_macos():
+    import shlex
+    apps = Path.home() / "Applications"
+    app = apps / f"{APP_NAME}.app"
+    plist_path = app / "Contents" / "Info.plist"
+    if app.exists():
+        # Only ever replace an app bundle this program made.
+        if not (plist_path.exists() and APP_ID in plist_path.read_text()):
+            raise Fatal(f"{app} already exists and wasn't made by this "
+                        "program; move it away and try again")
+        shutil.rmtree(app)
+    macos_dir = app / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    plist_path.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>{APP_NAME}</string>
+    <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
+    <key>CFBundleIdentifier</key><string>{APP_ID}</string>
+    <key>CFBundleExecutable</key><string>launcher</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>10.13</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+""")
+    # Apps started from Finder get a bare PATH that misses Homebrew/python.org
+    # Python, so remember the Python running now, and fall back to the normal
+    # launcher (which finds or downloads one) if it later disappears.
+    q = shlex.quote
+    launcher = macos_dir / "launcher"
+    launcher.write_text(f"""#!/bin/sh
+exec >>{q(str(LOG_FILE))} 2>&1
+if [ -x {q(sys.executable)} ]; then
+    exec {q(sys.executable)} {q(str(SCRIPT))}
+fi
+exec {q(str(HERE / "normalize.sh"))}
+""")
+    launcher.chmod(0o755)
+
+    made = [str(app)]
+    desktop = Path.home() / "Desktop"
+    if desktop.is_dir():
+        link = desktop / APP_NAME
+        if link.is_symlink():
+            link.unlink()
+        if not link.exists():
+            link.symlink_to(app)
+            made.append(str(link))
+    return made
+
+
+def _desktop_quote(s):
+    """Quote a path for the Exec= line of a .desktop file."""
+    for ch in ("\\", '"', "`", "$"):
+        s = s.replace(ch, "\\" + ch)
+    return '"' + s.replace("%", "%%") + '"'
+
+
+def _shortcut_linux():
+    entry = f"""[Desktop Entry]
+Type=Application
+Name={APP_NAME}
+Comment=Even out loud and quiet audio in videos
+Exec={_desktop_quote(str(HERE / "normalize.sh"))}
+Path={HERE}
+Icon=audio-volume-high
+Terminal=false
+Categories=AudioVideo;Audio;
+"""
+    places = [Path.home() / ".local" / "share" / "applications"]
+    try:
+        desktop = subprocess.run(["xdg-user-dir", "DESKTOP"],
+                                 capture_output=True, text=True).stdout.strip()
+    except OSError:
+        desktop = ""
+    desktop = Path(desktop) if desktop else Path.home() / "Desktop"
+    if desktop.is_dir() and desktop != Path.home():
+        places.append(desktop)
+
+    made = []
+    for place in places:
+        place.mkdir(parents=True, exist_ok=True)
+        f = place / "audio-normalize.desktop"
+        f.write_text(entry)
+        f.chmod(0o755)
+        if shutil.which("gio"):   # GNOME: mark the desktop icon as trusted
+            subprocess.run(["gio", "set", str(f), "metadata::trusted", "true"],
+                           capture_output=True)
+        made.append(str(f))
+    return made
+
+
+def create_shortcut():
+    import platform
+    makers = {"Windows": _shortcut_windows, "Darwin": _shortcut_macos,
+              "Linux": _shortcut_linux}
+    maker = makers.get(platform.system())
+    if maker is None:
+        raise Fatal(f"shortcuts aren't supported on {platform.system()}")
+    made = maker()
+    msg = (f"Created the {APP_NAME} shortcut:\n"
+           + "".join(f"  {m}\n" for m in made)
+           + "\nDouble-click it to open the program. If you move this "
+             "folder, create the shortcut again.")
+    print(msg)
+    if not sys.stdout.isatty():   # started by double-click, no terminal
+        popup(msg, error=False)
+
+
 def main():
+    # Started without a console (Windows pythonw, Mac .app, Linux menu):
+    # there is nowhere to print, so keep a log file instead.
+    if sys.stdout is None or sys.stderr is None:
+        sys.stdout = sys.stderr = open(LOG_FILE, "a", encoding="utf-8",
+                                       buffering=1)
+
     ap = argparse.ArgumentParser(
         description="Even out loud/quiet audio in video files so you don't "
                     "have to keep reaching for the remote. Run without a "
@@ -672,15 +895,34 @@ def main():
                     help="don't replace originals; write NAME.normalized.EXT")
     ap.add_argument("--force", action="store_true",
                     help="process files even if already normalized")
+    ap.add_argument("--create-shortcut", action="store_true",
+                    help="add a desktop / app-menu shortcut that opens the "
+                         "window without a terminal, then exit")
     opts = ap.parse_args()
+
+    if opts.create_shortcut:
+        try:
+            create_shortcut()
+        except Exception as e:   # Fatal, permissions, PowerShell missing...
+            popup_error(f"Could not create the shortcut: {e}")
+            sys.exit(1)
+        return
 
     if opts.path is None:
         opts.recursive = True
         try:
             run_gui(opts)
         except ImportError:
-            sys.exit("error: this Python has no tkinter (GUI) support. Use "
-                     "the normalize launcher, or pass a file/folder path.")
+            popup_error("This Python has no tkinter (GUI) support. Start the "
+                        "program with the normalize launcher instead, which "
+                        "fetches a Python that has it.")
+            sys.exit(1)
+        except Exception as e:   # anything that stops the window opening
+            import traceback
+            traceback.print_exc()
+            popup_error(f"Could not open the window: {e}\n\n"
+                        f"Details are in {LOG_FILE}")
+            sys.exit(1)
         return
 
     try:

@@ -296,9 +296,10 @@ def probe(path):
     return json.loads(out.stdout)
 
 
-def run_ffmpeg(args, duration, label):
+def run_ffmpeg(args, duration, label, on_progress=None):
     """
-    Run ffmpeg showing a one-line progress indicator.
+    Run ffmpeg showing a one-line progress indicator; on_progress, if given,
+    is called with 0..1 as it goes.
     Returns ffmpeg's stderr (needed to read loudnorm's measurement).
     """
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-progress", "pipe:1",
@@ -326,6 +327,8 @@ def run_ffmpeg(args, duration, label):
                 shown = pct
                 log(f"    {label}: {pct:3d}%  ({fmt_time(pos)} / "
                     f"{fmt_time(duration)})", temp=True)
+                if on_progress:
+                    on_progress(pct / 100)
     proc.wait()
     t.join()
 
@@ -402,9 +405,8 @@ def verify_output(path, src_info):
                            f"{fmt_time(src_dur)} to {fmt_time(new_dur)}")
 
 
-def process_file(src, opts):
-    log(f"\n==> {src.name}")
-
+def process_file(src, opts, report=lambda frac: None):
+    """Normalize one file. report(0..1) is called as the work progresses."""
     info = probe(src)
     if already_normalized(info) and not opts.force:
         log("    skipped: already normalized (use --force to redo)")
@@ -428,6 +430,12 @@ def process_file(src, opts):
     log(f"    {len(audio)} audio track(s), {fmt_time(duration)} long, "
         f"strength={opts.strength}, target={opts.target} LUFS")
 
+    # Progress through this file: one stage per analysed track + the write.
+    stages = len(audio) + 1
+
+    def stage(k):
+        return lambda frac: report((k + frac) / stages)
+
     # ---- Pass 1: measure each audio track after levelling ----------------
     measurements = []
     for i, s in enumerate(audio):
@@ -436,7 +444,7 @@ def process_file(src, opts):
              "-af", f"{build_chain(s, opts)},loudnorm={target}"
                     ":print_format=json",
              "-f", "null", "-"],
-            duration, f"analysing track {i + 1}/{len(audio)}",
+            duration, f"analysing track {i + 1}/{len(audio)}", stage(i),
         )
         m = parse_loudnorm_json(stderr)
         measurements.append(m)
@@ -485,7 +493,7 @@ def process_file(src, opts):
     args.append(str(tmp))
 
     try:
-        run_ffmpeg(args, duration, "writing")
+        run_ffmpeg(args, duration, "writing", stage(len(audio)))
         verify_output(tmp, info)
         os.replace(tmp, dst)           # atomic swap over the original
     finally:
@@ -515,6 +523,14 @@ def collect_files(target, recursive):
     ]
 
 
+def no_progress(index, total, name, frac, results):
+    """Progress hook; the GUI replaces it to drive its progress bar.
+    index/total: which file (1-based) of how many; frac: 0..1 through it."""
+
+
+progress = no_progress
+
+
 def run_batch(target, opts):
     """Process a file or folder. Returns (done, skipped, failed)."""
     setup_tools()
@@ -525,14 +541,22 @@ def run_batch(target, opts):
     if not files:
         raise Fatal(f"no video files found in {target}")
 
-    log(f"Found {len(files)} video file(s).")
+    total = len(files)
+    log(f"Found {total} video file(s).")
     results = {"done": 0, "skipped": 0, "failed": 0}
-    for f in files:
+    for i, f in enumerate(files, 1):
+        log(f"\n==> [{i}/{total}] {f.name}")
+        progress(i, total, f.name, 0.0, results)
+
+        def report(frac, i=i, name=f.name):
+            progress(i, total, name, frac, results)
+
         try:
-            results[process_file(f, opts)] += 1
+            results[process_file(f, opts, report)] += 1
         except RuntimeError as e:
             results["failed"] += 1
             log(f"    FAILED (original left untouched): {e}")
+        progress(i, total, f.name, 1.0, results)
 
     log(f"\nFinished: {results['done']} normalized, "
         f"{results['skipped']} skipped, {results['failed']} failed.")
@@ -544,10 +568,10 @@ def run_batch(target, opts):
 # --------------------------------------------------------------------------
 
 def run_gui(opts):
-    global log
+    global log, progress
     import queue
     import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     root = tk.Tk()
     root.title("Audio Normalize")
@@ -590,6 +614,17 @@ def run_gui(opts):
     strength_var.trace_add("write", show_hint)
     show_hint()
 
+    # Batch progress: overall bar, "File 20 of 210 ..." and the current file.
+    prog = tk.Frame(root, padx=8)
+    prog.pack(fill="x", pady=(0, 6))
+    prog_bar = ttk.Progressbar(prog, mode="determinate", maximum=1000)
+    prog_bar.pack(fill="x")
+    prog_status = tk.Label(prog, anchor="w", justify="left",
+                           text="Nothing running.")
+    prog_status.pack(fill="x", pady=(4, 0))
+    prog_file = tk.Label(prog, anchor="w", justify="left", text="")
+    prog_file.pack(fill="x")
+
     text = scrolledtext.ScrolledText(root, height=15, state="disabled",
                                      font="TkFixedFont")
     text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -599,6 +634,45 @@ def run_gui(opts):
     q = queue.Queue()
     state = {"busy": False, "temp": False}
     log = lambda msg, temp=False: q.put(("log", msg, temp))  # noqa: E731
+    progress = lambda i, total, name, frac, results: q.put(  # noqa: E731
+        ("progress", i, total, name, frac, dict(results)))
+
+    # Time estimate: average time of files actually processed so far (skipped
+    # files take no time, so they don't count).
+    timing = {"index": 0, "start": 0.0, "worked": 0, "times": []}
+
+    def fmt_left(seconds):
+        minutes = int(seconds // 60)
+        if minutes < 1:
+            return "less than a minute left"
+        if minutes < 60:
+            return f"about {minutes} min left"
+        return f"about {minutes // 60} h {minutes % 60:02d} min left"
+
+    def show_progress(i, total, name, frac, results):
+        import time
+        now = time.monotonic()
+        worked = results["done"] + results["failed"]
+        if i != timing["index"]:          # moved on to a new file
+            if timing["index"] and worked > timing["worked"]:
+                timing["times"].append(now - timing["start"])
+            timing.update(index=i, start=now, worked=worked)
+
+        prog_bar["value"] = ((i - 1) + frac) / total * 1000
+        if timing["times"]:
+            per_file = sum(timing["times"]) / len(timing["times"])
+        elif frac > 0.05:                 # first file: extrapolate from it
+            per_file = (now - timing["start"]) / frac
+        else:
+            per_file = None
+        left = (fmt_left(per_file * ((total - i) + (1 - frac)))
+                if per_file else "estimating time left...")
+        prog_status.configure(
+            text=f"File {i} of {total}  ·  {results['done']} normalized, "
+                 f"{results['skipped']} skipped, {results['failed']} failed"
+                 f"  ·  {left}")
+        prog_file.configure(text=f"Now: {name}  ({int(frac * 100)}%)")
+        root.title(f"{i}/{total} · Audio Normalize")
 
     def pump():
         while True:
@@ -616,10 +690,23 @@ def run_gui(opts):
                 text.see("end")
                 text.configure(state="disabled")
                 state["temp"] = temp
+            elif kind == "progress":
+                show_progress(*rest)
             elif kind == "finished":
                 state["busy"] = False
                 for w in (btn_file, btn_folder, strength_menu):
                     w.configure(state="normal")
+                result = rest[1]
+                if result:
+                    prog_bar["value"] = 1000
+                    prog_status.configure(
+                        text=f"Finished: {result['done']} normalized, "
+                             f"{result['skipped']} skipped, "
+                             f"{result['failed']} failed.")
+                else:
+                    prog_status.configure(text="Stopped.")
+                prog_file.configure(text="")
+                root.title("Audio Normalize")
                 if rest[0]:
                     messagebox.showerror("Audio Normalize", rest[0])
         root.after(100, pump)
@@ -631,18 +718,22 @@ def run_gui(opts):
         opts.strength = strengths[strength_var.get()][0]
         for w in (btn_file, btn_folder, strength_menu):
             w.configure(state="disabled")
+        timing.update(index=0, start=0.0, worked=0, times=[])
+        prog_bar["value"] = 0
+        prog_status.configure(text="Getting ready...")
+        prog_file.configure(text="")
 
         def work():
-            err = None
+            err, result = None, None
             try:
-                run_batch(target, opts)
+                result = run_batch(target, opts)
             except Fatal as e:
                 err = str(e)
                 log(f"error: {e}")
             except Exception as e:  # keep the window alive on anything else
                 err = f"Unexpected error: {e}"
                 log(err)
-            q.put(("finished", err))
+            q.put(("finished", err, result))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -861,6 +952,95 @@ def create_shortcut():
         popup(msg, error=False)
 
 
+# --------------------------------------------------------------------------
+# Updating: fetch the newest program files from GitHub
+# --------------------------------------------------------------------------
+
+GITHUB_REPO = "divvieesterhuizen/audio_normalize"
+GITHUB_BRANCH = "main"
+# Never touched by an update: tools downloaded per computer, and local files.
+UPDATE_SKIP = ("bin/", "runtime/", "normalize.log", ".DS_Store")
+
+
+def _git_blob_sha(path):
+    """The SHA git uses for a file's contents, to compare with GitHub's."""
+    import hashlib
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _github_json(url):
+    data, _ = _fetch(url)
+    return json.loads(data)
+
+
+def update_program():
+    # A git clone (e.g. the developer's own copy): let git do it, so the
+    # working copy stays consistent. --ff-only never overwrites local edits.
+    if (HERE / ".git").exists() and shutil.which("git"):
+        log("This folder is a git clone; updating with 'git pull'...")
+        out = subprocess.run(["git", "-C", str(HERE), "pull", "--ff-only"],
+                             capture_output=True, text=True, **_no_console())
+        log((out.stdout + out.stderr).strip())
+        if out.returncode != 0:
+            raise Fatal("git pull failed (see above). If you changed files "
+                        "here, commit or undo those changes first.")
+        return "Update finished (git pull)."
+
+    api = f"https://api.github.com/repos/{GITHUB_REPO}"
+    log(f"Checking GitHub ({GITHUB_REPO}) for a newer version...")
+    try:
+        tree = _github_json(f"{api}/git/trees/{GITHUB_BRANCH}?recursive=1")
+    except Exception as e:
+        raise Fatal(f"could not reach GitHub: {e}")
+
+    changed = []
+    for entry in tree.get("tree", []):
+        path = entry["path"]
+        if entry["type"] != "blob" or path.startswith(UPDATE_SKIP) \
+                or Path(path).name in UPDATE_SKIP:
+            continue
+        local = HERE / path
+        if local.exists() and _git_blob_sha(local) == entry["sha"]:
+            # Same contents; just make sure scripts are still runnable.
+            if entry.get("mode") == "100755" and os.name != "nt" \
+                    and not os.access(local, os.X_OK):
+                local.chmod(0o755)
+                log(f"  made {path} runnable again")
+            continue
+        changed.append(entry)
+
+    if not changed:
+        log("Already up to date.")
+        return "Audio Normalize is already up to date."
+
+    import base64
+    import hashlib
+    for entry in changed:
+        path = entry["path"]
+        log(f"  updating {path}")
+        blob = _github_json(f"{api}/git/blobs/{entry['sha']}")
+        data = base64.b64decode(blob["content"])
+        got = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        if got != entry["sha"]:
+            raise Fatal(f"download of {path} was corrupted; nothing more "
+                        "was changed, try again")
+        local = HERE / path
+        local.parent.mkdir(parents=True, exist_ok=True)
+        # Write a new file and swap it in, so a script that is running right
+        # now keeps reading its old copy instead of a half-changed one.
+        tmp = local.with_name(local.name + ".updating")
+        tmp.write_bytes(data)
+        if entry.get("mode") == "100755":
+            tmp.chmod(0o755)
+        os.replace(tmp, local)
+
+    msg = (f"Updated {len(changed)} file(s). If the program is open, close "
+           "it and open it again to use the new version.")
+    log(msg)
+    return msg
+
+
 def main():
     # Started without a console (Windows pythonw, Mac .app, Linux menu):
     # there is nowhere to print, so keep a log file instead.
@@ -898,7 +1078,22 @@ def main():
     ap.add_argument("--create-shortcut", action="store_true",
                     help="add a desktop / app-menu shortcut that opens the "
                          "window without a terminal, then exit")
+    ap.add_argument("--update", action="store_true",
+                    help="download the newest version of this program from "
+                         "GitHub, then exit")
     opts = ap.parse_args()
+
+    if opts.update:
+        try:
+            msg = update_program()
+        except Fatal as e:
+            log(f"error: {e}")
+            if not sys.stdout.isatty():
+                popup_error(f"Update failed: {e}")
+            sys.exit(1)
+        if not sys.stdout.isatty():   # started by double-click, no terminal
+            popup(msg, error=False)
+        return
 
     if opts.create_shortcut:
         try:

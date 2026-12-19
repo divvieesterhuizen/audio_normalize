@@ -38,6 +38,18 @@ Shortcut file again. When there's no terminal, errors are written to `normalize.
 this folder. (From a terminal, `normalize.sh --create-shortcut` or
 `normalize.bat --create-shortcut` does the same thing.)
 
+### Updating
+
+To get the newest version from GitHub, double-click the **Update** file for your system:
+`Update (Mac).command`, `Update (Windows).bat` or `Update (Linux).sh`. (From a terminal,
+`normalize.sh --update` or `normalize.bat --update` does the same.)
+
+Only changed files are downloaded, and each one is checked against GitHub's fingerprint
+(SHA) before it replaces the old file. The downloaded tools in `bin/` and `runtime/` are
+left alone, and your shortcut keeps working. If the program is open, reopen it after
+updating. If this folder is a git clone, the update runs `git pull`, which never
+overwrites changes you've made yourself.
+
 ### Without a shortcut
 
 | System | Window (pick a file or folder) | Terminal |
@@ -49,6 +61,11 @@ this folder. (From a terminal, `normalize.sh --create-shortcut` or
 The window has a **Strength** dropdown (Light, Medium or Strong) and two buttons,
 **Choose file…** and **Choose folder…**. Pick the strength first, then choose what to
 process. Choosing a folder also processes its sub-folders.
+
+While it works, a progress bar covers the whole batch. Under it, a status line shows
+**File 20 of 210**, how many files were normalized, skipped or failed, and roughly how
+much time is left. The window title shows `20/210`, so you can follow along while the
+window is minimized. In the terminal, each file is labelled `[20/210]`.
 
 > macOS may block `normalize.command` the first time because it was downloaded.
 > If it does, right-click → **Open** → **Open**.

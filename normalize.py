@@ -407,6 +407,10 @@ def verify_output(path, src_info):
 
 def process_file(src, opts, report=lambda frac: None):
     """Normalize one file. report(0..1) is called as the work progresses."""
+    # Fail fast instead of after a long analysis: the new file is written
+    # next to the original, so its folder must be writable.
+    if not os.access(src.parent, os.W_OK):
+        raise RuntimeError(f"Permission denied: can't write in {src.parent}")
     info = probe(src)
     if already_normalized(info) and not opts.force:
         log("    skipped: already normalized (use --force to redo)")
@@ -523,6 +527,46 @@ def collect_files(target, recursive):
     ]
 
 
+# Known error messages (from ffmpeg, ffprobe or the OS) -> a plain reason.
+FAILURE_REASONS = [
+    (("No space left on device",),
+     "The disk is full. Free up space and try again."),
+    (("Permission denied", "Operation not permitted", "Access is denied"),
+     "No permission to change this file. It may be read-only, or open in "
+     "another program."),
+    (("being used by another process",),
+     "The file is open in another program (e.g. a video player). Close it "
+     "and try again."),
+    (("moov atom not found", "Invalid data found when processing input",
+      "End of file", "Truncating packet", "partial file"),
+     "The file looks damaged or incomplete (for example an unfinished "
+     "download)."),
+    (("check failed: length changed",),
+     "The new version came out a different length from the original, so the "
+     "original was kept."),
+    (("check failed:",),
+     "The new version didn't match the original's tracks, so the original "
+     "was kept."),
+    (("could not read loudness measurement",),
+     "The audio couldn't be measured. The audio track may be damaged."),
+    (("codec not currently supported in container", "Could not find tag for codec",
+      "Subtitle encoding currently only possible from text to text",
+      "subtitle codec", "Subtitle codec"),
+     "This file has a track (often image-based subtitles) that can't be "
+     "stored in its format. Try converting it to .mkv first."),
+    (("Decoder (codec", "Unknown decoder", "decoding for stream"),
+     "The audio is in a format the bundled ffmpeg can't decode."),
+]
+
+
+def explain_failure(details):
+    for needles, reason in FAILURE_REASONS:
+        if any(n in details for n in needles):
+            return reason
+    first = details.strip().splitlines()[0] if details.strip() else "unknown"
+    return f"Unexpected error: {first}"
+
+
 def no_progress(index, total, name, frac, results):
     """Progress hook; the GUI replaces it to drive its progress bar.
     index/total: which file (1-based) of how many; frac: 0..1 through it."""
@@ -543,7 +587,8 @@ def run_batch(target, opts):
 
     total = len(files)
     log(f"Found {total} video file(s).")
-    results = {"done": 0, "skipped": 0, "failed": 0}
+    # "failures": one {"path", "reason", "details"} per file that failed.
+    results = {"done": 0, "skipped": 0, "failed": 0, "failures": []}
     for i, f in enumerate(files, 1):
         log(f"\n==> [{i}/{total}] {f.name}")
         progress(i, total, f.name, 0.0, results)
@@ -553,13 +598,22 @@ def run_batch(target, opts):
 
         try:
             results[process_file(f, opts, report)] += 1
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:   # OSError: disk full, no access
+            details = str(e) or type(e).__name__
+            reason = explain_failure(details)
             results["failed"] += 1
-            log(f"    FAILED (original left untouched): {e}")
+            results["failures"].append(
+                {"path": str(f), "reason": reason, "details": details})
+            log(f"    FAILED (original left untouched): {reason}")
+            log("    details: " + details.replace("\n", "\n      "))
         progress(i, total, f.name, 1.0, results)
 
     log(f"\nFinished: {results['done']} normalized, "
         f"{results['skipped']} skipped, {results['failed']} failed.")
+    if results["failures"]:
+        log("\nFailed files:")
+        for fail in results["failures"]:
+            log(f"  {fail['path']}\n      {fail['reason']}")
     return results
 
 
@@ -619,9 +673,13 @@ def run_gui(opts):
     prog.pack(fill="x", pady=(0, 6))
     prog_bar = ttk.Progressbar(prog, mode="determinate", maximum=1000)
     prog_bar.pack(fill="x")
-    prog_status = tk.Label(prog, anchor="w", justify="left",
+    status_row = tk.Frame(prog)
+    status_row.pack(fill="x", pady=(4, 0))
+    # Shown only once something has failed; opens the list of failures.
+    btn_failed = tk.Button(status_row, text="View failed")
+    prog_status = tk.Label(status_row, anchor="w", justify="left",
                            text="Nothing running.")
-    prog_status.pack(fill="x", pady=(4, 0))
+    prog_status.pack(side="left", fill="x", expand=True)
     prog_file = tk.Label(prog, anchor="w", justify="left", text="")
     prog_file.pack(fill="x")
 
@@ -635,7 +693,100 @@ def run_gui(opts):
     state = {"busy": False, "temp": False}
     log = lambda msg, temp=False: q.put(("log", msg, temp))  # noqa: E731
     progress = lambda i, total, name, frac, results: q.put(  # noqa: E731
-        ("progress", i, total, name, frac, dict(results)))
+        ("progress", i, total, name, frac,
+         dict(results, failures=list(results["failures"]))))
+    failures = []          # what the "View failed" window lists
+
+    def set_failures(new):
+        failures[:] = new
+        if failures:
+            btn_failed.configure(text=f"View failed ({len(failures)})")
+            if not btn_failed.winfo_ismapped():
+                btn_failed.pack(side="right", padx=(6, 0), before=prog_status)
+        else:
+            btn_failed.pack_forget()
+
+    def reveal(path):
+        """Show a file in Finder / Explorer / the file manager."""
+        import platform
+        system = platform.system()
+        try:
+            if system == "Darwin":
+                subprocess.Popen(["open", "-R", path])
+            elif system == "Windows":
+                subprocess.Popen(["explorer", "/select,", path])
+            else:
+                subprocess.Popen(["xdg-open", str(Path(path).parent)])
+        except OSError as e:
+            messagebox.showerror("Audio Normalize",
+                                 f"Couldn't open the folder: {e}")
+
+    def show_failures():
+        win = tk.Toplevel(root)
+        win.title(f"Failed videos ({len(failures)})")
+        win.geometry("780x460")
+        win.minsize(480, 300)
+
+        buttons = tk.Frame(win, padx=8, pady=8)
+        buttons.pack(side="bottom", fill="x")
+        details = scrolledtext.ScrolledText(win, height=9, state="disabled",
+                                            font="TkFixedFont", wrap="word")
+        details.pack(side="bottom", fill="x", padx=8)
+        tk.Label(win, anchor="w", padx=8, text="Click a video to see the "
+                 "full details. The originals were left unchanged."
+                 ).pack(side="top", fill="x", pady=(8, 4))
+
+        table = tk.Frame(win, padx=8)
+        table.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(table, columns=("file", "reason"),
+                            show="headings", selectmode="browse")
+        tree.heading("file", text="Video")
+        tree.heading("reason", text="Why it failed")
+        tree.column("file", width=240, stretch=False)
+        tree.column("reason", width=500)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        for k, f in enumerate(failures):
+            tree.insert("", "end", iid=str(k),
+                        values=(Path(f["path"]).name, f["reason"]))
+
+        def selected():
+            sel = tree.selection()
+            return failures[int(sel[0])] if sel else None
+
+        def on_select(_=None):
+            f = selected()
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            if f:
+                details.insert("end", f"{f['path']}\n\n{f['reason']}\n\n"
+                                      f"Technical details:\n{f['details']}")
+            details.configure(state="disabled")
+
+        def copy_all():
+            report = "\n\n".join(
+                f"{f['path']}\n  {f['reason']}\n  {f['details']}"
+                for f in failures)
+            win.clipboard_clear()
+            win.clipboard_append(report)
+            copy_btn.configure(text="Copied")
+            win.after(1500, lambda: copy_btn.configure(text="Copy list"))
+
+        tree.bind("<<TreeviewSelect>>", on_select)
+        tk.Button(buttons, text="Close", command=win.destroy
+                  ).pack(side="right")
+        copy_btn = tk.Button(buttons, text="Copy list", command=copy_all)
+        copy_btn.pack(side="right", padx=(0, 6))
+        tk.Button(buttons, text="Show in folder",
+                  command=lambda: selected() and reveal(selected()["path"])
+                  ).pack(side="left")
+        if failures:
+            tree.selection_set("0")
+            tree.focus("0")
+
+    btn_failed.configure(command=show_failures)
 
     # Time estimate: average time of files actually processed so far (skipped
     # files take no time, so they don't count).
@@ -673,6 +824,8 @@ def run_gui(opts):
                  f"  ·  {left}")
         prog_file.configure(text=f"Now: {name}  ({int(frac * 100)}%)")
         root.title(f"{i}/{total} · Audio Normalize")
+        if len(results["failures"]) != len(failures):
+            set_failures(results["failures"])
 
     def pump():
         while True:
@@ -698,6 +851,7 @@ def run_gui(opts):
                     w.configure(state="normal")
                 result = rest[1]
                 if result:
+                    set_failures(result["failures"])
                     prog_bar["value"] = 1000
                     prog_status.configure(
                         text=f"Finished: {result['done']} normalized, "
@@ -719,6 +873,7 @@ def run_gui(opts):
         for w in (btn_file, btn_folder, strength_menu):
             w.configure(state="disabled")
         timing.update(index=0, start=0.0, worked=0, times=[])
+        set_failures([])
         prog_bar["value"] = 0
         prog_status.configure(text="Getting ready...")
         prog_file.configure(text="")

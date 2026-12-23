@@ -67,6 +67,13 @@ While it works, a progress bar covers the whole batch. Under it, a status line s
 much time is left. The window title shows `20/210`, so you can follow along while the
 window is minimized. In the terminal, each file is labelled `[20/210]`.
 
+If any video fails, a **View failed (N)** button appears. It lists each failed video with
+a plain-English reason, such as "the file looks damaged or incomplete", "no permission
+to change this file" or "the disk is full". Click a video to see the full technical
+details. **Show in folder** opens its location, and **Copy list** copies everything to
+the clipboard. Failed videos are always left unchanged. In the terminal, the failed
+files and their reasons are listed at the end of the run.
+
 > macOS may block `normalize.command` the first time because it was downloaded.
 > If it does, right-click → **Open** → **Open**.
 

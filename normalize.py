@@ -413,7 +413,8 @@ def process_file(src, opts, report=lambda frac: None):
         raise RuntimeError(f"Permission denied: can't write in {src.parent}")
     info = probe(src)
     if already_normalized(info) and not opts.force:
-        log("    skipped: already normalized (use --force to redo)")
+        log("    skipped: already normalized (to redo it, tick 'Redo videos...' "
+            "or use --force)")
         return "skipped"
     audio = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     if not audio:
@@ -585,16 +586,31 @@ def run_batch(target, opts):
     if not files:
         raise Fatal(f"no video files found in {target}")
 
-    total = len(files)
-    log(f"Found {total} video file(s).")
+    log(f"Found {len(files)} video file(s).")
+    pending = list(files)
+    return run_files(lambda: pending.pop(0) if pending else None,
+                     lambda: len(pending), opts)
+
+
+def run_files(next_file, remaining, opts):
+    """Process files one at a time until next_file() returns None.
+    remaining() says how many are still waiting, so the total can grow while
+    this runs (the GUI queue adds to it)."""
+    setup_tools()
     # "failures": one {"path", "reason", "details"} per file that failed.
     results = {"done": 0, "skipped": 0, "failed": 0, "failures": []}
-    for i, f in enumerate(files, 1):
+    i = 0
+    while True:
+        f = next_file()
+        if f is None:
+            break
+        i += 1
+        total = i + remaining()
         log(f"\n==> [{i}/{total}] {f.name}")
         progress(i, total, f.name, 0.0, results)
 
         def report(frac, i=i, name=f.name):
-            progress(i, total, name, frac, results)
+            progress(i, i + remaining(), name, frac, results)
 
         try:
             results[process_file(f, opts, report)] += 1
@@ -606,7 +622,7 @@ def run_batch(target, opts):
                 {"path": str(f), "reason": reason, "details": details})
             log(f"    FAILED (original left untouched): {reason}")
             log("    details: " + details.replace("\n", "\n      "))
-        progress(i, total, f.name, 1.0, results)
+        progress(i, i + remaining(), f.name, 1.0, results)
 
     log(f"\nFinished: {results['done']} normalized, "
         f"{results['skipped']} skipped, {results['failed']} failed.")
@@ -629,8 +645,24 @@ def run_gui(opts):
 
     root = tk.Tk()
     root.title("Audio Normalize")
-    root.geometry("640x420")
-    root.minsize(420, 260)
+    root.minsize(520, 360)
+
+    # Open at 800x600 (smaller only if the screen is), centred.
+    def size_window():
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w, h = min(800, sw - 40), min(600, sh - 80)
+        root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        return w, h
+
+    want_w, want_h = size_window()
+
+    def recheck_size():
+        # Some Linux window managers ignore a size set before the window is
+        # shown; if it came up much smaller, apply the size again.
+        if root.winfo_width() < want_w * 0.8 or root.winfo_height() < want_h * 0.8:
+            size_window()
+
+    root.after(250, recheck_size)
     # When started from a shortcut the window can open behind others.
     root.lift()
     root.attributes("-topmost", True)
@@ -668,6 +700,30 @@ def run_gui(opts):
     strength_var.trace_add("write", show_hint)
     show_hint()
 
+    # Force: process videos even if they carry the "already normalized" tag.
+    force_var = tk.BooleanVar(value=bool(opts.force))
+    force_check = tk.Checkbutton(
+        root, variable=force_var, anchor="w", padx=8,
+        text="Redo videos that were already normalized "
+             "(evens them out again, on top of the last time)")
+    force_check.pack(fill="x", pady=(0, 6))
+
+    # Queue: collect videos from several places, then start them in one go.
+    import collections
+    queued = collections.deque()          # Paths waiting to be processed
+    queue_lock = threading.Lock()         # the worker thread pops from it
+    qrow = tk.Frame(root, padx=8)
+    qrow.pack(fill="x", pady=(0, 6))
+    btn_add = tk.Menubutton(qrow, text="Add to queue ▾", relief="raised",
+                            padx=8, pady=3)
+    add_menu = tk.Menu(btn_add, tearoff=False)
+    btn_add.configure(menu=add_menu)
+    btn_add.pack(side="left")
+    queue_label = tk.Label(qrow, anchor="w", text="")
+    queue_label.pack(side="left", padx=(8, 0))
+    btn_clear = tk.Button(qrow, text="Clear")
+    btn_start_queue = tk.Button(qrow, text="Start queue")
+
     # Batch progress: overall bar, "File 20 of 210 ..." and the current file.
     prog = tk.Frame(root, padx=8)
     prog.pack(fill="x", pady=(0, 6))
@@ -690,7 +746,7 @@ def run_gui(opts):
     text.mark_gravity("temp_start", "left")
 
     q = queue.Queue()
-    state = {"busy": False, "temp": False}
+    state = {"busy": False, "temp": False, "queue_running": False}
     log = lambda msg, temp=False: q.put(("log", msg, temp))  # noqa: E731
     progress = lambda i, total, name, frac, results: q.put(  # noqa: E731
         ("progress", i, total, name, frac,
@@ -845,10 +901,14 @@ def run_gui(opts):
                 state["temp"] = temp
             elif kind == "progress":
                 show_progress(*rest)
+            elif kind == "queue":
+                refresh_queue()
             elif kind == "finished":
                 state["busy"] = False
-                for w in (btn_file, btn_folder, strength_menu):
+                state["queue_running"] = False
+                for w in controls:
                     w.configure(state="normal")
+                refresh_queue()
                 result = rest[1]
                 if result:
                     set_failures(result["failures"])
@@ -865,23 +925,194 @@ def run_gui(opts):
                     messagebox.showerror("Audio Normalize", rest[0])
         root.after(100, pump)
 
-    def start(target):
-        if not target or state["busy"]:
+    # Settings can't change halfway through a run.
+    controls = (btn_file, btn_folder, strength_menu, force_check)
+
+    def refresh_queue():
+        with queue_lock:
+            n = len(queued)
+        if n == 0:
+            queue_label.configure(text="Queue is empty.")
+        elif state["queue_running"]:
+            queue_label.configure(
+                text=f"{n} more waiting (they run automatically)")
+        else:
+            queue_label.configure(
+                text=f"{n} video{'s' if n != 1 else ''} in the queue")
+        # "Start queue" only when there's something to start and nothing is
+        # running; "Clear" whenever something is waiting.
+        btn_start_queue.pack_forget()
+        btn_clear.pack_forget()
+        if n and not state["busy"]:
+            btn_start_queue.configure(text=f"Start queue ({n})")
+            btn_start_queue.pack(side="right")
+        if n:
+            btn_clear.pack(side="right", padx=(0, 6))
+
+    def add_paths(paths):
+        added = 0
+        with queue_lock:
+            have = set(queued)
+            for p in (Path(p).resolve() for p in paths):
+                if p not in have:
+                    queued.append(p)
+                    have.add(p)
+                    added += 1
+        dup = len(paths) - added
+        log(f"Added {added} video(s) to the queue"
+            + (f" ({dup} were already in it)" if dup else "") + ".")
+        refresh_queue()
+
+    types = [("Video files", " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))),
+             ("All files", "*")]
+
+    # ---- File/folder pickers ------------------------------------------------
+    # Mac and Windows: Tk uses the system's own dialogs, which are fine.
+    # Linux: Tk's built-in dialog is small and dated, so use the desktop's own
+    # (zenity on GNOME and most others, kdialog on KDE) when installed, and
+    # otherwise enlarge Tk's.
+    import platform
+    on_linux = platform.system() == "Linux"
+    last_dir = {"path": str(Path.home())}
+    video_globs = " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+
+    def run_dialog(cmd):
+        """Run an external dialog while keeping this window responsive.
+        Returns its output lines, or None if cancelled / it failed."""
+        import time
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return None
+        while p.poll() is None:
+            root.update()
+            time.sleep(0.03)
+        out = p.stdout.read()
+        if p.returncode != 0:
+            return [] if p.returncode == 1 else None   # 1 = cancelled
+        return [line for line in out.splitlines() if line.strip()]
+
+    def linux_dialog(title, folder=False, multiple=False):
+        """Returns a list of paths ([] if cancelled), or None if no desktop
+        dialog program is available."""
+        kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+        tools = ["kdialog", "zenity"] if kde else ["zenity", "kdialog"]
+        for tool in tools:
+            if not shutil.which(tool):
+                continue
+            if tool == "zenity":
+                cmd = ["zenity", "--file-selection", "--title", title,
+                       "--filename", last_dir["path"] + "/"]
+                if folder:
+                    cmd.append("--directory")
+                else:
+                    cmd += ["--file-filter", f"Video files | {video_globs}",
+                            "--file-filter", "All files | *"]
+                if multiple:
+                    cmd += ["--multiple", "--separator", "\n"]
+            else:
+                if folder:
+                    cmd = ["kdialog", "--title", title,
+                           "--getexistingdirectory", last_dir["path"]]
+                else:
+                    cmd = ["kdialog", "--title", title, "--getopenfilename",
+                           last_dir["path"], f"{video_globs} | Video files"]
+                    if multiple:
+                        cmd += ["--multiple", "--separate-output"]
+            result = run_dialog(cmd)
+            if result is not None:
+                return result
+        return None
+
+    def enlarge_tk_dialog():
+        # Tk's own dialog windows have fixed names; resize whichever is open.
+        for name in (".__tk_filedialog", ".__tk_choosedir"):
+            try:
+                root.tk.call("wm", "geometry", name, "900x550")
+            except tk.TclError:
+                pass
+
+    def pick(title, folder=False, multiple=False):
+        """Ask for files or a folder. Returns a list of paths ([] if none)."""
+        if dialog_open["busy"]:
+            return []
+        dialog_open["busy"] = True
+        try:
+            chosen = None
+            if on_linux:
+                chosen = linux_dialog(title, folder, multiple)
+                if chosen is None:            # no zenity/kdialog: use Tk's
+                    root.after(60, enlarge_tk_dialog)
+            if chosen is None:
+                start_dir = last_dir["path"]
+                if folder:
+                    r = filedialog.askdirectory(title=title, initialdir=start_dir)
+                    chosen = [r] if r else []
+                elif multiple:
+                    chosen = list(filedialog.askopenfilenames(
+                        title=title, filetypes=types, initialdir=start_dir))
+                else:
+                    r = filedialog.askopenfilename(
+                        title=title, filetypes=types, initialdir=start_dir)
+                    chosen = [r] if r else []
+            if chosen:
+                first = Path(chosen[0])
+                last_dir["path"] = str(first if folder else first.parent)
+            return chosen
+        finally:
+            dialog_open["busy"] = False
+
+    dialog_open = {"busy": False}
+
+    def add_videos():
+        picked = pick("Add videos to the queue", multiple=True)
+        if picked:
+            add_paths(picked)
+
+    def add_folder():
+        chosen = pick("Add a folder of videos to the queue", folder=True)
+        folder = chosen[0] if chosen else None
+        if not folder:
+            return
+        files = collect_files(Path(folder), recursive=True)
+        if not files:
+            messagebox.showinfo("Audio Normalize",
+                                f"No video files found in {folder}.")
+            return
+        add_paths(files)
+
+    def clear_queue():
+        with queue_lock:
+            queued.clear()
+        log("Queue cleared.")
+        refresh_queue()
+
+    add_menu.add_command(label="Videos...", command=add_videos)
+    add_menu.add_command(label="Folder (with sub-folders)...",
+                         command=add_folder)
+    btn_clear.configure(command=clear_queue)
+
+    def start_job(job, queue_run=False):
+        if state["busy"]:
             return
         state["busy"] = True
+        state["queue_running"] = queue_run
         opts.strength = strengths[strength_var.get()][0]
-        for w in (btn_file, btn_folder, strength_menu):
+        opts.force = force_var.get()
+        for w in controls:
             w.configure(state="disabled")
         timing.update(index=0, start=0.0, worked=0, times=[])
         set_failures([])
         prog_bar["value"] = 0
         prog_status.configure(text="Getting ready...")
         prog_file.configure(text="")
+        refresh_queue()
 
         def work():
             err, result = None, None
             try:
-                result = run_batch(target, opts)
+                result = job()
             except Fatal as e:
                 err = str(e)
                 log(f"error: {e}")
@@ -892,12 +1123,34 @@ def run_gui(opts):
 
         threading.Thread(target=work, daemon=True).start()
 
-    types = [("Video files", " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))),
-             ("All files", "*")]
+    def start(target):
+        if target:
+            start_job(lambda: run_batch(target, opts))
+
+    def start_queue():
+        # Runs on the worker thread: take the next video, and ask the window
+        # (main thread) to update its queue count.
+        def next_file():
+            with queue_lock:
+                f = queued.popleft() if queued else None
+            q.put(("queue",))
+            return f
+
+        def remaining():
+            with queue_lock:
+                return len(queued)
+
+        start_job(lambda: run_files(next_file, remaining, opts),
+                  queue_run=True)
+
+    btn_start_queue.configure(command=start_queue)
+    def first_or_none(paths):
+        return paths[0] if paths else None
+
     btn_file.configure(command=lambda: start(
-        filedialog.askopenfilename(title="Choose a video", filetypes=types)))
+        first_or_none(pick("Choose a video"))))
     btn_folder.configure(command=lambda: start(
-        filedialog.askdirectory(title="Choose a folder of videos")))
+        first_or_none(pick("Choose a folder of videos", folder=True))))
 
     def on_close():
         if state["busy"] and not messagebox.askokcancel(
@@ -909,7 +1162,9 @@ def run_gui(opts):
         os._exit(0)   # stop the worker thread and any running ffmpeg
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    log("Choose a video file or a folder of videos to begin.")
+    log("Choose a video or folder to start now, or use Add to queue to "
+        "collect videos and start them together.")
+    refresh_queue()
     pump()
     root.mainloop()
 

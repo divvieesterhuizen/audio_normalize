@@ -59,8 +59,23 @@ overwrites changes you've made yourself.
 | Windows | Double-click `normalize.bat` | `normalize.bat "Movie.mkv"` |
 
 The window has a **Strength** dropdown (Light, Medium or Strong) and two buttons,
-**Choose file…** and **Choose folder…**. Pick the strength first, then choose what to
-process. Choosing a folder also processes its sub-folders.
+**Choose file…** and **Choose folder…**, which start straight away. Pick the strength
+first, then choose what to process. Choosing a folder also processes its sub-folders.
+
+To collect videos from several places first, use **Add to queue ▾**: choose
+**Videos…** (select one or more) or **Folder…** (includes sub-folders). Videos already
+in the queue aren't added twice. Once anything is queued, a **Start queue (N)** button
+appears; **Clear** empties the queue. Videos you add while the queue is running are
+picked up automatically.
+
+On Linux, the file pickers use your desktop's own dialog, `zenity` (GNOME and most
+others) or `kdialog` (KDE). Most desktops already have one; if yours doesn't, install
+`zenity` for the best experience. Without either, the program uses a basic built-in
+dialog, enlarged to a usable size. The pickers open in the folder you used last.
+
+Videos that were already normalized are skipped. Tick **Redo videos that were already
+normalized** to process them again. This evens them out once more, on top of the first
+pass, so use it when you want a stronger result, such as after switching to Strong.
 
 While it works, a progress bar covers the whole batch. Under it, a status line shows
 **File 20 of 210**, how many files were normalized, skipped or failed, and roughly how
